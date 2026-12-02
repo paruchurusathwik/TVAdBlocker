@@ -12,6 +12,11 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
 
+      - name: Download Ad Blocklist
+        run: |
+          mkdir -p app/src/main/assets
+          curl -sSL https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts -o app/src/main/assets/hosts.txt
+
       - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
