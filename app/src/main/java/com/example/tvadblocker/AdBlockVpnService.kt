@@ -4,26 +4,27 @@ import android.content.Intent
 import android.net.VpnService
 import android.os.ParcelFileDescriptor
 import android.util.Log
+import java.io.BufferedReader
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStreamReader
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 class AdBlockVpnService : VpnService() {
 
-    private var vpnInterface: ParcelFileDescriptor? = null
-    @Volatile private var isRunning = false
+    companion object {
+        val blockedCount = AtomicInteger(0)
+        @Volatile var lastBlockedDomain: String = "None"
+        @Volatile var loadedDomainsCount: Int = 0
+        @Volatile var isVpnRunning: Boolean = false
+    }
 
-    private val blockedDomains = hashSetOf(
-        "doubleclick.net",
-        "googleads.g.doubleclick.net",
-        "pagead2.googlesyndication.com",
-        "adservice.google.com",
-        "ads.pubmatic.com",
-        "samsungads.com"
-    )
+    private var vpnInterface: ParcelFileDescriptor? = null
+    private val blockedDomains = HashSet<String>(150000)
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == "STOP") {
@@ -34,8 +35,34 @@ class AdBlockVpnService : VpnService() {
         return START_STICKY
     }
 
+    private fun loadBlocklist() {
+        if (blockedDomains.isNotEmpty()) return
+        try {
+            assets.open("hosts.txt").use { inputStream ->
+                BufferedReader(InputStreamReader(inputStream)).useLines { lines ->
+                    lines.forEach { rawLine ->
+                        val line = rawLine.trim()
+                        if (line.startsWith("0.0.0.0 ")) {
+                            val parts = line.split(" ", "\t")
+                            if (parts.size >= 2) {
+                                val domain = parts[1].trim().lowercase()
+                                if (domain.isNotEmpty() && domain != "0.0.0.0") {
+                                    blockedDomains.add(domain)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            loadedDomainsCount = blockedDomains.size
+            Log.d("TVAdBlocker", "Loaded $loadedDomainsCount domains")
+        } catch (e: Exception) {
+            Log.e("TVAdBlocker", "Failed to load hosts.txt: ${e.message}")
+        }
+    }
+
     private fun startVpn() {
-        if (isRunning) return
+        if (isVpnRunning) return
 
         val builder = Builder()
             .setSession("TVAdBlocker")
@@ -44,9 +71,12 @@ class AdBlockVpnService : VpnService() {
             .addRoute("192.0.2.1", 32)
 
         vpnInterface = builder.establish() ?: return
-        isRunning = true
+        isVpnRunning = true
 
-        thread(start = true) { runPacketLoop() }
+        thread(start = true) {
+            loadBlocklist()
+            runPacketLoop()
+        }
     }
 
     private fun runPacketLoop() {
@@ -55,7 +85,7 @@ class AdBlockVpnService : VpnService() {
         val output = FileOutputStream(fd)
         val buffer = ByteArray(32767)
 
-        while (isRunning) {
+        while (isVpnRunning) {
             try {
                 val length = input.read(buffer)
                 if (length <= 0) continue
@@ -72,6 +102,8 @@ class AdBlockVpnService : VpnService() {
                 val domain = extractDomainName(dnsPayload)
 
                 val dnsResponse = if (isBlocked(domain)) {
+                    blockedCount.incrementAndGet()
+                    lastBlockedDomain = domain
                     Log.d("TVAdBlocker", "BLOCKED: $domain")
                     buildBlockedDnsResponse(dnsPayload)
                 } else {
@@ -83,14 +115,21 @@ class AdBlockVpnService : VpnService() {
                     output.write(responsePacket)
                 }
             } catch (e: Exception) {
-                if (isRunning) Log.e("TVAdBlocker", "Packet error: ${e.message}")
+                if (isVpnRunning) Log.e("TVAdBlocker", "Packet error: ${e.message}")
             }
         }
     }
 
+    // Fast O(1) lookup checking the exact domain and its parent domains
     private fun isBlocked(domain: String): Boolean {
-        val clean = domain.lowercase()
-        return blockedDomains.any { clean == it || clean.endsWith(".$it") }
+        var check = domain.lowercase()
+        while (check.isNotEmpty()) {
+            if (blockedDomains.contains(check)) return true
+            val dotIndex = check.indexOf('.')
+            if (dotIndex == -1) break
+            check = check.substring(dotIndex + 1)
+        }
+        return false
     }
 
     private fun extractDomainName(dns: ByteArray): String {
@@ -178,7 +217,7 @@ class AdBlockVpnService : VpnService() {
     }
 
     private fun stopVpn() {
-        isRunning = false
+        isVpnRunning = false
         vpnInterface?.close()
         vpnInterface = null
         stopSelf()
